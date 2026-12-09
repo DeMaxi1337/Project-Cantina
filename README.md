@@ -2,6 +2,10 @@
 
 Compatibility patcher and incremental modernization project for **Shufflepuck Cantina (v1.10)** on modern Android (Android 14–16).
 
+## Preview
+![Shufflepuck Cantina Lobby Widescreen](docs/images/preview-1.jpg)
+![Shufflepuck Cantina Gameplay Widescreen](docs/images/preview-2.jpg)
+
 > **Note:** This repository does **not** include copyrighted game assets (`Data.jet`, original APK, or `.so` binaries). Supply your own legally obtained original APK.
 
 ## Structure
