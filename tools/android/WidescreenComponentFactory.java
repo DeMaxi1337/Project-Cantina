@@ -11,8 +11,51 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 
 public final class WidescreenComponentFactory extends AppComponentFactory {
+    private static void restoreSaveIfCorrupt(Activity activity) {
+        try {
+            File filesDir = activity.getFilesDir();
+            File primary = new File(filesDir, "data.dat");
+            File backup = new File(filesDir, "data.dat.bak");
+            if ((!primary.exists() || primary.length() == 0) && backup.exists() && backup.length() > 0) {
+                copyAtomic(backup, primary);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void backupSave(Activity activity) {
+        try {
+            File filesDir = activity.getFilesDir();
+            File primary = new File(filesDir, "data.dat");
+            File backup = new File(filesDir, "data.dat.bak");
+            if (primary.exists() && primary.length() > 0) {
+                copyAtomic(primary, backup);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void copyAtomic(File src, File dst) throws Exception {
+        File tmp = new File(dst.getParentFile(), dst.getName() + ".tmp");
+        try (FileInputStream in = new FileInputStream(src);
+             FileOutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.getFD().sync();
+        }
+        if (dst.exists()) {
+            dst.delete();
+        }
+        tmp.renameTo(dst);
+    }
     private static void applyWidescreen(Activity activity) {
         Window window = activity.getWindow();
         if (window == null) {
@@ -67,7 +110,9 @@ public final class WidescreenComponentFactory extends AppComponentFactory {
         app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
             @Override
             public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+                restoreSaveIfCorrupt(activity);
                 applyWidescreen(activity);
+                KeepAliveService.start(activity);
             }
 
             @Override
@@ -81,16 +126,25 @@ public final class WidescreenComponentFactory extends AppComponentFactory {
             }
 
             @Override
-            public void onActivityPaused(Activity activity) {}
+            public void onActivityPaused(Activity activity) {
+                backupSave(activity);
+            }
 
             @Override
-            public void onActivityStopped(Activity activity) {}
+            public void onActivityStopped(Activity activity) {
+                backupSave(activity);
+            }
 
             @Override
             public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
 
             @Override
-            public void onActivityDestroyed(Activity activity) {}
+            public void onActivityDestroyed(Activity activity) {
+                backupSave(activity);
+                if (activity.isFinishing()) {
+                    KeepAliveService.stop(activity);
+                }
+            }
         });
         return app;
     }

@@ -119,9 +119,8 @@ def _axml_append_utf16_strings(sp_chunk: bytearray, new_strings: list[str]) -> t
     return out, scount
 
 
-def _axml_add_app_component_factory(axml: bytearray, factory_class: str) -> bytearray:
-    """Insert android:appComponentFactory into <application> by appending strings & extending resource map."""
-    # Split AXML into top-level chunks
+def _axml_add_app_component_factory_and_service(axml: bytearray, factory_class: str, service_class: str) -> bytearray:
+    """Insert android:appComponentFactory into <application> and add <service android:name=service_class />."""
     chunks = []
     pos = 8
     while pos + 8 <= len(axml):
@@ -132,10 +131,13 @@ def _axml_add_app_component_factory(axml: bytearray, factory_class: str) -> byte
     sp_idx = next(i for i, (t, _) in enumerate(chunks) if t == 0x0001)
     rm_idx = next(i for i, (t, _) in enumerate(chunks) if t == 0x0180)
 
-    sp_chunk, base_str_idx = _axml_append_utf16_strings(chunks[sp_idx][1], ["appComponentFactory", factory_class])
+    sp_chunk, base_str_idx = _axml_append_utf16_strings(
+        chunks[sp_idx][1], ["appComponentFactory", factory_class, service_class]
+    )
     chunks[sp_idx] = (0x0001, sp_chunk)
     attr_name_idx = base_str_idx
     attr_val_idx = base_str_idx + 1
+    svc_val_idx = base_str_idx + 2
 
     # Extend RES_XML_RESOURCE_MAP_TYPE so resIds[attr_name_idx] = 0x0101057a (android:appComponentFactory)
     rm_type, rm_hdr, rm_size = struct.unpack_from("<HHI", chunks[rm_idx][1], 0)
@@ -150,10 +152,11 @@ def _axml_add_app_component_factory(axml: bytearray, factory_class: str) -> byte
     struct.pack_into(f"<{len(res_ids)}I", new_rm, rm_hdr, *res_ids)
     chunks[rm_idx] = (0x0180, new_rm)
 
-    # Find <application> (contains android:allowBackup 0x01010280) and append attribute
+    # Find <application> (contains android:allowBackup 0x01010280) and append android:appComponentFactory
     allow_backup_idx = res_ids.index(0x01010280) if 0x01010280 in res_ids else -1
+    name_attr_idx = res_ids.index(0x01010003) if 0x01010003 in res_ids else -1
+    app_chunk_idx = None
     android_ns_idx = None
-    app_patched = False
     for i, (t, buf) in enumerate(chunks):
         if t == 0x0102:
             attr_count = struct.unpack_from("<H", buf, 28)[0]
@@ -166,12 +169,44 @@ def _axml_add_app_component_factory(axml: bytearray, factory_class: str) -> byte
                     struct.pack_into("<I", buf, 4, len(buf))
                     struct.pack_into("<H", buf, 28, attr_count + 1)
                     chunks[i] = (t, buf)
-                    app_patched = True
+                    app_chunk_idx = i
                     break
-        if app_patched:
+        if app_chunk_idx is not None:
             break
-    if not app_patched:
+    if app_chunk_idx is None:
         raise RuntimeError("Could not find <application> element in AXML")
+
+    # Clone an existing <service android:name="..." /> START_ELEMENT + END_ELEMENT template
+    svc_start_tmpl = None
+    svc_end_tmpl = None
+    for i in range(app_chunk_idx + 1, len(chunks) - 1):
+        t, buf = chunks[i]
+        if t == 0x0102:
+            attr_count = struct.unpack_from("<H", buf, 28)[0]
+            if attr_count == 1:
+                _, nidx, _, _, _, _, _ = struct.unpack_from("<IIIHBBi", buf, 36)
+                nt, nbuf = chunks[i + 1]
+                if nidx == name_attr_idx and nt == 0x0103:
+                    # Check if this element is <service> (tag name == "service" in StringPool)
+                    elem_name_idx = struct.unpack_from("<I", buf, 20)[0]
+                    # Read UTF-16LE string at elem_name_idx
+                    sp = chunks[sp_idx][1]
+                    str_start = struct.unpack_from("<I", sp, 20)[0]
+                    off = struct.unpack_from("<I", sp, 28 + elem_name_idx * 4)[0]
+                    slen = struct.unpack_from("<H", sp, str_start + off)[0]
+                    tag = sp[str_start + off + 2:str_start + off + 2 + slen * 2].decode("utf-16le", errors="ignore")
+                    if tag == "service":
+                        svc_start_tmpl = bytearray(buf)
+                        svc_end_tmpl = bytearray(nbuf)
+                        break
+
+    if svc_start_tmpl is not None and svc_end_tmpl is not None:
+        # Update android:name attribute value to svc_val_idx
+        struct.pack_into("<i", svc_start_tmpl, 36 + 8, svc_val_idx)
+        struct.pack_into("<i", svc_start_tmpl, 36 + 16, svc_val_idx)
+        chunks.insert(app_chunk_idx + 1, (0x0102, svc_start_tmpl))
+        chunks.insert(app_chunk_idx + 2, (0x0103, svc_end_tmpl))
+        print(f"[manifest] Added <service android:name=\"{service_class}\" />")
 
     total_size = 8 + sum(len(b) for _, b in chunks)
     out = bytearray(struct.pack("<HHI", 0x0003, 8, total_size))
@@ -187,15 +222,17 @@ def patch_axml(
     widescreen: bool = False,
 ) -> bytearray:
     if widescreen:
-        axml = _axml_add_app_component_factory(
+        axml = _axml_add_app_component_factory_and_service(
             axml,
             "com.aghartastudio.googleplay.shufflepuck.WidescreenComponentFactory",
+            "com.aghartastudio.googleplay.shufflepuck.KeepAliveService",
         )
 
     pos = 8
     target_attr_idx = None
     min_attr_idx = None
     debug_attr_idx = None
+    large_heap_attr_idx = None
     cfg_attr_idx = None
     patched_sdk = False
     while pos + 8 <= len(axml):
@@ -210,6 +247,8 @@ def patch_axml(
                     min_attr_idx = i
                 elif rid == 0x0101000F:  # android:debuggable
                     debug_attr_idx = i
+                elif rid == 0x010102BA:  # android:largeHeap
+                    large_heap_attr_idx = i
                 elif rid == 0x0101001F:  # android:configChanges
                     cfg_attr_idx = i
         elif ctype == 0x0102:
@@ -228,6 +267,9 @@ def patch_axml(
                 elif debuggable and debug_attr_idx is not None and name_idx == debug_attr_idx and val_type == 0x12:
                     struct.pack_into("<i", axml, aoff + 16, -1)
                     print("[manifest] android:debuggable -> true")
+                elif widescreen and large_heap_attr_idx is not None and name_idx == large_heap_attr_idx and val_type == 0x12:
+                    struct.pack_into("<i", axml, aoff + 16, -1)
+                    print("[manifest] android:largeHeap -> true")
                 elif cfg_attr_idx is not None and name_idx == cfg_attr_idx and val_type == 0x11:
                     # Add screenSize (0x400) | smallestScreenSize (0x800) | density (0x1000) to prevent Activity restart
                     new_cfg = val_data | 0x1C00
@@ -266,7 +308,8 @@ def patch_dex_legacy_services(dex: bytearray) -> bytearray:
 
 
 def compile_widescreen_dex(tmp_dir: Path, build_tools: Path) -> bytes:
-    java_src = Path(__file__).resolve().parent / "android" / "WidescreenComponentFactory.java"
+    android_dir = Path(__file__).resolve().parent / "android"
+    java_srcs = [str(p) for p in sorted(android_dir.glob("*.java"))]
     android_jar = build_tools.parent.parent / "platforms" / "android-34" / "android.jar"
     if not android_jar.exists():
         raise FileNotFoundError(f"Missing android.jar at {android_jar}")
@@ -275,7 +318,7 @@ def compile_widescreen_dex(tmp_dir: Path, build_tools: Path) -> bytes:
     cls_dir.mkdir(parents=True, exist_ok=True)
     dex_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run([
-        "javac", "--release", "8", "-cp", str(android_jar), "-d", str(cls_dir), str(java_src)
+        "javac", "--release", "8", "-cp", str(android_jar), "-d", str(cls_dir), *java_srcs
     ], check=True)
     class_files = [str(p) for p in cls_dir.rglob("*.class")]
     d8 = build_tools / ("d8.bat" if os.name == "nt" else "d8")

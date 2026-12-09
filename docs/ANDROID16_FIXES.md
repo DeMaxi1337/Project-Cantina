@@ -20,7 +20,8 @@ Root causes preventing original `Shufflepuck Cantina v1.10` (`armeabi-v7a`, 2013
    - Original APK used v1 JAR signing only.
    - **Fix:** Aligned with `zipalign -p 4` and signed with APK Signature Scheme v1/v2/v3 via `apksigner`.
 
-5. **True Edge-to-Edge Widescreen & Minimize Stability (`--widescreen`)**
+5. **True Edge-to-Edge Widescreen & Minimize / RAM Keep-Alive (`--widescreen`)**
    - **`libnative_subclass.so` (`0xe514`):** Raised the 16:9 (`1.775f`) letterbox quad threshold in the engine to `4.0f`, eliminating black sidebars on 20:9 / 21:9 displays.
-   - **`WidescreenComponentFactory` (`classes2.dex`):** Hooks `AppComponentFactory` + `ActivityLifecycleCallbacks` to enable `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` / `SHORT_EDGES`, `setDecorFitsSystemWindows(false)`, and `IMMERSIVE_STICKY` without modifying original `classes.dex` logic.
-   - **`AndroidManifest.xml`:** Added `screenSize | smallestScreenSize | density` (`0x1c00`) to `android:configChanges` so minimizing/switching does not recreate the `Activity`.
+   - **`WidescreenComponentFactory` (`classes2.dex`):** Hooks `AppComponentFactory` + `ActivityLifecycleCallbacks` to enable `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` / `SHORT_EDGES`, `setDecorFitsSystemWindows(false)`, `IMMERSIVE_STICKY`, and automatic atomic `data.dat` ↔ `data.dat.bak` backup/recovery on pause/stop/start.
+   - **`KeepAliveService` (`classes2.dex`):** Lightweight foreground service (`oom_adj=50`, `FGS`, `cached=false`) started while the game session is active so Android 16 / HyperOS does not evict the minimized game from RAM.
+   - **`AndroidManifest.xml`:** Added `screenSize | smallestScreenSize | density` (`0x1c00`) to `android:configChanges`, enabled `android:largeHeap="true"`, and registered `.KeepAliveService`.
