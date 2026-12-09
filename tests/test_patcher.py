@@ -48,6 +48,13 @@ class PatcherTests(unittest.TestCase):
         self.assertEqual(new_sdk, 27)
         self.assertEqual(new_dbg, -1)
 
+    def test_patch_so_widescreen_raises_letterbox_threshold(self):
+        so = bytearray(0xE520)
+        struct.pack_into("<I", so, 0xE514, 0x3FE33333)  # 1.775f
+        patched = patcher.patch_so_widescreen(so)
+        val = struct.unpack_from("<f", patched, 0xE514)[0]
+        self.assertEqual(val, 4.0)
+
 
 if __name__ == "__main__":
     unittest.main()

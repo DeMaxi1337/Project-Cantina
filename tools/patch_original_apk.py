@@ -82,10 +82,121 @@ def patch_so_remove_textrel(data: bytearray) -> bytearray:
     return data
 
 
-def patch_axml(axml: bytearray, new_target_sdk: int, debuggable: bool = False) -> bytearray:
+def patch_so_widescreen(data: bytearray) -> bytearray:
+    """Raise the 1.775 (16:9) letterbox-bar threshold at 0xe514 to 4.0 so ultra-wide screens render full width."""
+    off = 0xE514
+    orig = struct.pack("<I", 0x3FE33333)  # 1.775f
+    assert bytes(data[off:off + 4]) == orig, f"Unexpected float at 0x{off:x}: {data[off:off + 4].hex()}"
+    data[off:off + 4] = struct.pack("<I", 0x40800000)  # 4.0f
+    return data
+
+
+def _axml_append_utf16_strings(sp_chunk: bytearray, new_strings: list[str]) -> tuple[bytearray, int]:
+    """Append UTF-16LE strings to an AXML StringPool chunk without shifting existing indices."""
+    ctype, chdr, csize, scount, stcount, flags, str_start, style_start = struct.unpack_from("<HHIIIIII", sp_chunk, 0)
+    assert ctype == 0x0001 and (flags & 0x100) == 0 and style_start == 0, "Expected UTF-16LE StringPool without styles"
+
+    old_offsets = list(struct.unpack_from(f"<{scount}I", sp_chunk, chdr))
+    old_str_data = bytearray(sp_chunk[str_start:csize])
+    # Strip trailing 4-byte alignment padding if needed; we'll re-pad at the end
+    new_offsets = list(old_offsets)
+    for s in new_strings:
+        new_offsets.append(len(old_str_data))
+        u16 = s.encode("utf-16le")
+        old_str_data.extend(struct.pack("<H", len(s)))
+        old_str_data.extend(u16)
+        old_str_data.extend(b"\x00\x00")
+    while len(old_str_data) % 4 != 0:
+        old_str_data.append(0)
+
+    new_scount = scount + len(new_strings)
+    new_str_start = chdr + new_scount * 4
+    new_csize = new_str_start + len(old_str_data)
+    out = bytearray(new_csize)
+    struct.pack_into("<HHIIIIII", out, 0, ctype, chdr, new_csize, new_scount, stcount, flags, new_str_start, 0)
+    struct.pack_into(f"<{new_scount}I", out, chdr, *new_offsets)
+    out[new_str_start:] = old_str_data
+    return out, scount
+
+
+def _axml_add_app_component_factory(axml: bytearray, factory_class: str) -> bytearray:
+    """Insert android:appComponentFactory into <application> by appending strings & extending resource map."""
+    # Split AXML into top-level chunks
+    chunks = []
+    pos = 8
+    while pos + 8 <= len(axml):
+        ctype, chdr, csize = struct.unpack_from("<HHI", axml, pos)
+        chunks.append((ctype, bytearray(axml[pos:pos + csize])))
+        pos += csize
+
+    sp_idx = next(i for i, (t, _) in enumerate(chunks) if t == 0x0001)
+    rm_idx = next(i for i, (t, _) in enumerate(chunks) if t == 0x0180)
+
+    sp_chunk, base_str_idx = _axml_append_utf16_strings(chunks[sp_idx][1], ["appComponentFactory", factory_class])
+    chunks[sp_idx] = (0x0001, sp_chunk)
+    attr_name_idx = base_str_idx
+    attr_val_idx = base_str_idx + 1
+
+    # Extend RES_XML_RESOURCE_MAP_TYPE so resIds[attr_name_idx] = 0x0101057a (android:appComponentFactory)
+    rm_type, rm_hdr, rm_size = struct.unpack_from("<HHI", chunks[rm_idx][1], 0)
+    old_rcount = (rm_size - rm_hdr) // 4
+    res_ids = list(struct.unpack_from(f"<{old_rcount}I", chunks[rm_idx][1], rm_hdr))
+    while len(res_ids) <= attr_name_idx:
+        res_ids.append(0)
+    res_ids[attr_name_idx] = 0x0101057A
+    new_rm_size = rm_hdr + len(res_ids) * 4
+    new_rm = bytearray(new_rm_size)
+    struct.pack_into("<HHI", new_rm, 0, rm_type, rm_hdr, new_rm_size)
+    struct.pack_into(f"<{len(res_ids)}I", new_rm, rm_hdr, *res_ids)
+    chunks[rm_idx] = (0x0180, new_rm)
+
+    # Find <application> (contains android:allowBackup 0x01010280) and append attribute
+    allow_backup_idx = res_ids.index(0x01010280) if 0x01010280 in res_ids else -1
+    android_ns_idx = None
+    app_patched = False
+    for i, (t, buf) in enumerate(chunks):
+        if t == 0x0102:
+            attr_count = struct.unpack_from("<H", buf, 28)[0]
+            for a in range(attr_count):
+                ns, nidx, _, _, _, _, _ = struct.unpack_from("<IIIHBBi", buf, 36 + a * 20)
+                if nidx == allow_backup_idx:
+                    android_ns_idx = ns
+                    new_attr = struct.pack("<IIIHBBi", android_ns_idx, attr_name_idx, attr_val_idx, 8, 0, 0x03, attr_val_idx)
+                    buf.extend(new_attr)
+                    struct.pack_into("<I", buf, 4, len(buf))
+                    struct.pack_into("<H", buf, 28, attr_count + 1)
+                    chunks[i] = (t, buf)
+                    app_patched = True
+                    break
+        if app_patched:
+            break
+    if not app_patched:
+        raise RuntimeError("Could not find <application> element in AXML")
+
+    total_size = 8 + sum(len(b) for _, b in chunks)
+    out = bytearray(struct.pack("<HHI", 0x0003, 8, total_size))
+    for _, b in chunks:
+        out.extend(b)
+    return out
+
+
+def patch_axml(
+    axml: bytearray,
+    new_target_sdk: int,
+    debuggable: bool = False,
+    widescreen: bool = False,
+) -> bytearray:
+    if widescreen:
+        axml = _axml_add_app_component_factory(
+            axml,
+            "com.aghartastudio.googleplay.shufflepuck.WidescreenComponentFactory",
+        )
+
     pos = 8
     target_attr_idx = None
+    min_attr_idx = None
     debug_attr_idx = None
+    cfg_attr_idx = None
     patched_sdk = False
     while pos + 8 <= len(axml):
         ctype, chdr, csize = struct.unpack_from("<HHI", axml, pos)
@@ -95,8 +206,12 @@ def patch_axml(axml: bytearray, new_target_sdk: int, debuggable: bool = False) -
                 rid = struct.unpack_from("<I", axml, pos + chdr + i * 4)[0]
                 if rid == 0x01010270:  # android:targetSdkVersion
                     target_attr_idx = i
+                elif rid == 0x0101020C:  # android:minSdkVersion
+                    min_attr_idx = i
                 elif rid == 0x0101000F:  # android:debuggable
                     debug_attr_idx = i
+                elif rid == 0x0101001F:  # android:configChanges
+                    cfg_attr_idx = i
         elif ctype == 0x0102:
             attr_count = struct.unpack_from("<H", axml, pos + 28)[0]
             attr_start = pos + 36
@@ -107,9 +222,17 @@ def patch_axml(axml: bytearray, new_target_sdk: int, debuggable: bool = False) -
                     struct.pack_into("<i", axml, aoff + 16, new_target_sdk)
                     print(f"[manifest] targetSdkVersion: {val_data} -> {new_target_sdk}")
                     patched_sdk = True
+                elif widescreen and min_attr_idx is not None and name_idx == min_attr_idx and val_type == 0x10:
+                    struct.pack_into("<i", axml, aoff + 16, 21)
+                    print(f"[manifest] minSdkVersion: {val_data} -> 21")
                 elif debuggable and debug_attr_idx is not None and name_idx == debug_attr_idx and val_type == 0x12:
                     struct.pack_into("<i", axml, aoff + 16, -1)
                     print("[manifest] android:debuggable -> true")
+                elif cfg_attr_idx is not None and name_idx == cfg_attr_idx and val_type == 0x11:
+                    # Add screenSize (0x400) | smallestScreenSize (0x800) | density (0x1000) to prevent Activity restart
+                    new_cfg = val_data | 0x1C00
+                    if new_cfg != val_data:
+                        struct.pack_into("<i", axml, aoff + 16, new_cfg)
         pos += csize
     if not patched_sdk:
         raise RuntimeError("Could not find targetSdkVersion in AXML")
@@ -142,6 +265,26 @@ def patch_dex_legacy_services(dex: bytearray) -> bytearray:
     return dex
 
 
+def compile_widescreen_dex(tmp_dir: Path, build_tools: Path) -> bytes:
+    java_src = Path(__file__).resolve().parent / "android" / "WidescreenComponentFactory.java"
+    android_jar = build_tools.parent.parent / "platforms" / "android-34" / "android.jar"
+    if not android_jar.exists():
+        raise FileNotFoundError(f"Missing android.jar at {android_jar}")
+    cls_dir = tmp_dir / "ws_classes"
+    dex_dir = tmp_dir / "ws_dex"
+    cls_dir.mkdir(parents=True, exist_ok=True)
+    dex_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run([
+        "javac", "--release", "8", "-cp", str(android_jar), "-d", str(cls_dir), str(java_src)
+    ], check=True)
+    class_files = [str(p) for p in cls_dir.rglob("*.class")]
+    d8 = build_tools / ("d8.bat" if os.name == "nt" else "d8")
+    subprocess.run([
+        str(d8), "--min-api", "28", "--output", str(dex_dir), *class_files
+    ], check=True)
+    return (dex_dir / "classes.dex").read_bytes()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Patch Shufflepuck Cantina v1.10 APK for Android 14-16.")
     parser.add_argument("--input", required=True, type=Path, help="Path to original APK")
@@ -151,6 +294,7 @@ def main():
     parser.add_argument("--key-pass", default="pass:android", help="Key password (apksigner format)")
     parser.add_argument("--build-tools", type=Path, default=Path(os.environ.get("ANDROID_BUILD_TOOLS", r"C:\Android\Sdk\build-tools\34.0.0")))
     parser.add_argument("--debuggable", action="store_true", help="Enable android:debuggable=true for adb run-as save backup")
+    parser.add_argument("--widescreen", action="store_true", help="Enable edge-to-edge widescreen & cutout support (classes2.dex)")
     args = parser.parse_args()
 
     zipalign = args.build_tools / ("zipalign.exe" if os.name == "nt" else "zipalign")
@@ -170,8 +314,11 @@ def main():
                 if item.filename == "lib/armeabi-v7a/libnative_subclass.so":
                     raw = patch_so_remove_textrel(raw)
                     print("[elf] Removed TEXTREL at 0x6004 (PIC __on_dlclose)")
+                    if args.widescreen:
+                        raw = patch_so_widescreen(raw)
+                        print("[elf] Raised letterbox aspect cap 1.775 -> 4.0 at 0xe514")
                 elif item.filename == "AndroidManifest.xml":
-                    raw = patch_axml(raw, 27, debuggable=args.debuggable)
+                    raw = patch_axml(raw, 27, debuggable=args.debuggable, widescreen=args.widescreen)
                 elif item.filename == "classes.dex":
                     raw = patch_dex_legacy_services(raw)
 
@@ -182,6 +329,11 @@ def main():
                 else:
                     zi.compress_type = zipfile.ZIP_DEFLATED
                 zout.writestr(zi, raw)
+
+            if args.widescreen:
+                classes2 = compile_widescreen_dex(tmp_dir, args.build_tools)
+                zout.writestr("classes2.dex", classes2, compress_type=zipfile.ZIP_DEFLATED)
+                print(f"[widescreen] Added classes2.dex ({len(classes2)} bytes)")
 
         subprocess.run([str(zipalign), "-f", "-p", "4", str(unaligned), str(aligned)], check=True)
         subprocess.run([
