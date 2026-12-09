@@ -1,0 +1,25 @@
+# Ignored legacy workspace
+ShufflePuck-ARM64/
+
+# Proprietary game files & build artifacts (never commit)
+original/
+output/
+build/
+*.apk
+*.jet
+*.so
+*.dump
+*.bin
+*.keystore
+*.jks
+*.p12
+
+# Python / Rust / C++
+__pycache__/
+*.py[cod]
+.venv/
+target/
+CMakeFiles/
+*.log
+.DS_Store
+Thumbs.db

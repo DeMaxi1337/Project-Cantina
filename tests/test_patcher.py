@@ -1,0 +1,50 @@
+import hashlib
+import struct
+import sys
+import unittest
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import patch_original_apk as patcher
+
+
+class PatcherTests(unittest.TestCase):
+    def test_patch_dex_recomputes_sha1_and_adler32(self):
+        dex = bytearray(0x61000)
+        dex[0:8] = b"dex\n035\x00"
+        # Minimal code_item headers at expected offsets
+        struct.pack_into("<I", dex, 0x60740 + 12, 54)
+        struct.pack_into("<I", dex, 0x5D788 + 12, 6)
+
+        patched = patcher.patch_dex_legacy_services(dex)
+
+        # gameservices.a.j() -> return-void (0x000e) + nops
+        self.assertEqual(struct.unpack_from("<H", patched, 0x60740 + 16)[0], 0x000E)
+        self.assertEqual(struct.unpack_from("<H", patched, 0x60740 + 18)[0], 0x0000)
+        # BillingService.onStartCommand() -> const/4 v0, 2; return v0
+        self.assertEqual(struct.unpack_from("<HH", patched, 0x5D788 + 16), (0x2012, 0x000F))
+        # Valid SHA-1 and Adler32
+        self.assertEqual(patched[12:32], hashlib.sha1(patched[32:]).digest())
+        self.assertEqual(
+            struct.unpack_from("<I", patched, 8)[0],
+            zlib.adler32(patched[12:]) & 0xFFFFFFFF,
+        )
+
+    def test_patch_axml_target_sdk(self):
+        # Minimal synthetic AXML with RES_XML_RESOURCE_MAP_TYPE + RES_XML_START_ELEMENT_TYPE
+        res_map = struct.pack("<HHII", 0x0180, 8, 12, 0x01010270)
+        attr = struct.pack("<IIIHBBi", 0, 0, 0, 8, 0, 0x10, 16)
+        start_elem = bytearray(36)
+        struct.pack_into("<HHI", start_elem, 0, 0x0102, 16, 36 + len(attr))
+        struct.pack_into("<H", start_elem, 28, 1)
+        axml = bytearray(struct.pack("<HHI", 0x0003, 8, 8 + len(res_map) + len(start_elem) + len(attr)))
+        axml += res_map + start_elem + attr
+
+        patched = patcher.patch_axml_target_sdk(axml, 27)
+        new_val = struct.unpack_from("<i", patched, len(patched) - 4)[0]
+        self.assertEqual(new_val, 27)
+
+
+if __name__ == "__main__":
+    unittest.main()

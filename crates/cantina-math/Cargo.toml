@@ -1,0 +1,6 @@
+[package]
+name = "cantina-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure deterministic math primitives for Shufflepuck Cantina (Stage 2)"
