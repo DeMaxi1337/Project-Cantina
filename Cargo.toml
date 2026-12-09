@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/cantina-math",
+    "crates/cantina-save",
 ]
 
 [workspace.package]

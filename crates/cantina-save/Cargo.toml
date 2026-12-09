@@ -1,0 +1,6 @@
+[package]
+name = "cantina-save"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Atomic save storage, CRC32 integrity checks, and .bak fallback for data.dat"

@@ -31,19 +31,22 @@ class PatcherTests(unittest.TestCase):
             zlib.adler32(patched[12:]) & 0xFFFFFFFF,
         )
 
-    def test_patch_axml_target_sdk(self):
-        # Minimal synthetic AXML with RES_XML_RESOURCE_MAP_TYPE + RES_XML_START_ELEMENT_TYPE
-        res_map = struct.pack("<HHII", 0x0180, 8, 12, 0x01010270)
-        attr = struct.pack("<IIIHBBi", 0, 0, 0, 8, 0, 0x10, 16)
+    def test_patch_axml_target_sdk_and_debuggable(self):
+        # Minimal synthetic AXML with targetSdkVersion (0x01010270) and debuggable (0x0101000f)
+        res_map = struct.pack("<HHIII", 0x0180, 8, 16, 0x01010270, 0x0101000F)
+        attr_sdk = struct.pack("<IIIHBBi", 0, 0, 0, 8, 0, 0x10, 16)
+        attr_dbg = struct.pack("<IIIHBBi", 0, 1, 0, 8, 0, 0x12, 0)
         start_elem = bytearray(36)
-        struct.pack_into("<HHI", start_elem, 0, 0x0102, 16, 36 + len(attr))
-        struct.pack_into("<H", start_elem, 28, 1)
-        axml = bytearray(struct.pack("<HHI", 0x0003, 8, 8 + len(res_map) + len(start_elem) + len(attr)))
-        axml += res_map + start_elem + attr
+        struct.pack_into("<HHI", start_elem, 0, 0x0102, 16, 36 + len(attr_sdk) + len(attr_dbg))
+        struct.pack_into("<H", start_elem, 28, 2)
+        axml = bytearray(struct.pack("<HHI", 0x0003, 8, 8 + len(res_map) + len(start_elem) + len(attr_sdk) + len(attr_dbg)))
+        axml += res_map + start_elem + attr_sdk + attr_dbg
 
-        patched = patcher.patch_axml_target_sdk(axml, 27)
-        new_val = struct.unpack_from("<i", patched, len(patched) - 4)[0]
-        self.assertEqual(new_val, 27)
+        patched = patcher.patch_axml(axml, 27, debuggable=True)
+        new_sdk = struct.unpack_from("<i", patched, len(patched) - 24)[0]
+        new_dbg = struct.unpack_from("<i", patched, len(patched) - 4)[0]
+        self.assertEqual(new_sdk, 27)
+        self.assertEqual(new_dbg, -1)
 
 
 if __name__ == "__main__":

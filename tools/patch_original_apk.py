@@ -82,29 +82,42 @@ def patch_so_remove_textrel(data: bytearray) -> bytearray:
     return data
 
 
-def patch_axml_target_sdk(axml: bytearray, new_target_sdk: int) -> bytearray:
+def patch_axml(axml: bytearray, new_target_sdk: int, debuggable: bool = False) -> bytearray:
     pos = 8
     target_attr_idx = None
+    debug_attr_idx = None
+    patched_sdk = False
     while pos + 8 <= len(axml):
         ctype, chdr, csize = struct.unpack_from("<HHI", axml, pos)
         if ctype == 0x0180:
             count = (csize - chdr) // 4
             for i in range(count):
-                if struct.unpack_from("<I", axml, pos + chdr + i * 4)[0] == 0x01010270:
+                rid = struct.unpack_from("<I", axml, pos + chdr + i * 4)[0]
+                if rid == 0x01010270:  # android:targetSdkVersion
                     target_attr_idx = i
-                    break
-        elif ctype == 0x0102 and target_attr_idx is not None:
+                elif rid == 0x0101000F:  # android:debuggable
+                    debug_attr_idx = i
+        elif ctype == 0x0102:
             attr_count = struct.unpack_from("<H", axml, pos + 28)[0]
             attr_start = pos + 36
             for a in range(attr_count):
                 aoff = attr_start + a * 20
                 _, name_idx, _, _, _, val_type, val_data = struct.unpack_from("<IIIHBBi", axml, aoff)
-                if name_idx == target_attr_idx and val_type == 0x10:
+                if target_attr_idx is not None and name_idx == target_attr_idx and val_type == 0x10:
                     struct.pack_into("<i", axml, aoff + 16, new_target_sdk)
                     print(f"[manifest] targetSdkVersion: {val_data} -> {new_target_sdk}")
-                    return axml
+                    patched_sdk = True
+                elif debuggable and debug_attr_idx is not None and name_idx == debug_attr_idx and val_type == 0x12:
+                    struct.pack_into("<i", axml, aoff + 16, -1)
+                    print("[manifest] android:debuggable -> true")
         pos += csize
-    raise RuntimeError("Could not find targetSdkVersion in AXML")
+    if not patched_sdk:
+        raise RuntimeError("Could not find targetSdkVersion in AXML")
+    return axml
+
+
+def patch_axml_target_sdk(axml: bytearray, new_target_sdk: int) -> bytearray:
+    return patch_axml(axml, new_target_sdk, debuggable=False)
 
 
 def patch_dex_legacy_services(dex: bytearray) -> bytearray:
@@ -137,6 +150,7 @@ def main():
     parser.add_argument("--ks-pass", default="pass:android", help="Keystore password (apksigner format)")
     parser.add_argument("--key-pass", default="pass:android", help="Key password (apksigner format)")
     parser.add_argument("--build-tools", type=Path, default=Path(os.environ.get("ANDROID_BUILD_TOOLS", r"C:\Android\Sdk\build-tools\34.0.0")))
+    parser.add_argument("--debuggable", action="store_true", help="Enable android:debuggable=true for adb run-as save backup")
     args = parser.parse_args()
 
     zipalign = args.build_tools / ("zipalign.exe" if os.name == "nt" else "zipalign")
@@ -157,7 +171,7 @@ def main():
                     raw = patch_so_remove_textrel(raw)
                     print("[elf] Removed TEXTREL at 0x6004 (PIC __on_dlclose)")
                 elif item.filename == "AndroidManifest.xml":
-                    raw = patch_axml_target_sdk(raw, 27)
+                    raw = patch_axml(raw, 27, debuggable=args.debuggable)
                 elif item.filename == "classes.dex":
                     raw = patch_dex_legacy_services(raw)
 

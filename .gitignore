@@ -5,6 +5,7 @@ ShufflePuck-ARM64/
 original/
 output/
 build/
+backups/
 *.apk
 *.jet
 *.so
