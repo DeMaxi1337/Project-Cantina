@@ -32,4 +32,4 @@ adb install -r output/ShufflePuck-Original-A16-signed.apk
 
 ## Disclaimer
 
-Project Cantina is an unofficial, non-commercial fan remake. It is not affiliated with, endorsed by, or sponsored by Agharta Studio. The original game 'Shufflepuck Cantina' and its assets are the property of their respective copyright holders. We do not distribute original game code or assets.
+Project Cantina is an unofficial, non-commercial fan remake. It is not affiliated with, endorsed by, or sponsored by Agharta Studio. The original game **Shufflepuck Cantina** and its assets are the property of their respective copyright holders. We do not distribute original game code or assets.
