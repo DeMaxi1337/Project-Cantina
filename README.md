@@ -30,4 +30,6 @@ adb install -r output/ShufflePuck-Original-A16-signed.apk
 - **Stage 1 (Done):** Run original `armeabi-v7a` APK cleanly on Android 16 with zero changes to gameplay, UI, or assets.
 - **Stage 2 (Next):** Incrementally rewrite isolated modules in Rust, verified 1-to-1 against the original game.
 
+## Disclaimer
+
 Project Cantina is an unofficial, non-commercial fan remake. It is not affiliated with, endorsed by, or sponsored by Agharta Studio. The original game 'Shufflepuck Cantina' and its assets are the property of their respective copyright holders. We do not distribute original game code or assets.
