@@ -132,20 +132,23 @@ def _axml_add_app_component_factory_and_service(axml: bytearray, factory_class: 
     rm_idx = next(i for i, (t, _) in enumerate(chunks) if t == 0x0180)
 
     sp_chunk, base_str_idx = _axml_append_utf16_strings(
-        chunks[sp_idx][1], ["appComponentFactory", factory_class, service_class]
+        chunks[sp_idx][1], ["appComponentFactory", factory_class, "launchMode"]
     )
     chunks[sp_idx] = (0x0001, sp_chunk)
     attr_name_idx = base_str_idx
     attr_val_idx = base_str_idx + 1
-    svc_val_idx = base_str_idx + 2
+    launch_mode_attr_idx = base_str_idx + 2
 
-    # Extend RES_XML_RESOURCE_MAP_TYPE so resIds[attr_name_idx] = 0x0101057a (android:appComponentFactory)
+    # Extend RES_XML_RESOURCE_MAP_TYPE so:
+    #   resIds[attr_name_idx] = 0x0101057a (android:appComponentFactory)
+    #   resIds[launch_mode_attr_idx] = 0x0101001d (android:launchMode)
     rm_type, rm_hdr, rm_size = struct.unpack_from("<HHI", chunks[rm_idx][1], 0)
     old_rcount = (rm_size - rm_hdr) // 4
     res_ids = list(struct.unpack_from(f"<{old_rcount}I", chunks[rm_idx][1], rm_hdr))
-    while len(res_ids) <= attr_name_idx:
+    while len(res_ids) <= launch_mode_attr_idx:
         res_ids.append(0)
     res_ids[attr_name_idx] = 0x0101057A
+    res_ids[launch_mode_attr_idx] = 0x0101001D
     new_rm_size = rm_hdr + len(res_ids) * 4
     new_rm = bytearray(new_rm_size)
     struct.pack_into("<HHI", new_rm, 0, rm_type, rm_hdr, new_rm_size)
@@ -154,7 +157,7 @@ def _axml_add_app_component_factory_and_service(axml: bytearray, factory_class: 
 
     # Find <application> (contains android:allowBackup 0x01010280) and append android:appComponentFactory
     allow_backup_idx = res_ids.index(0x01010280) if 0x01010280 in res_ids else -1
-    name_attr_idx = res_ids.index(0x01010003) if 0x01010003 in res_ids else -1
+    screen_orient_idx = res_ids.index(0x0101001E) if 0x0101001E in res_ids else -1
     app_chunk_idx = None
     android_ns_idx = None
     for i, (t, buf) in enumerate(chunks):
@@ -176,37 +179,20 @@ def _axml_add_app_component_factory_and_service(axml: bytearray, factory_class: 
     if app_chunk_idx is None:
         raise RuntimeError("Could not find <application> element in AXML")
 
-    # Clone an existing <service android:name="..." /> START_ELEMENT + END_ELEMENT template
-    svc_start_tmpl = None
-    svc_end_tmpl = None
-    for i in range(app_chunk_idx + 1, len(chunks) - 1):
-        t, buf = chunks[i]
-        if t == 0x0102:
-            attr_count = struct.unpack_from("<H", buf, 28)[0]
-            if attr_count == 1:
-                _, nidx, _, _, _, _, _ = struct.unpack_from("<IIIHBBi", buf, 36)
-                nt, nbuf = chunks[i + 1]
-                if nidx == name_attr_idx and nt == 0x0103:
-                    # Check if this element is <service> (tag name == "service" in StringPool)
-                    elem_name_idx = struct.unpack_from("<I", buf, 20)[0]
-                    # Read UTF-16LE string at elem_name_idx
-                    sp = chunks[sp_idx][1]
-                    str_start = struct.unpack_from("<I", sp, 20)[0]
-                    off = struct.unpack_from("<I", sp, 28 + elem_name_idx * 4)[0]
-                    slen = struct.unpack_from("<H", sp, str_start + off)[0]
-                    tag = sp[str_start + off + 2:str_start + off + 2 + slen * 2].decode("utf-16le", errors="ignore")
-                    if tag == "service":
-                        svc_start_tmpl = bytearray(buf)
-                        svc_end_tmpl = bytearray(nbuf)
-                        break
-
-    if svc_start_tmpl is not None and svc_end_tmpl is not None:
-        # Update android:name attribute value to svc_val_idx
-        struct.pack_into("<i", svc_start_tmpl, 36 + 8, svc_val_idx)
-        struct.pack_into("<i", svc_start_tmpl, 36 + 16, svc_val_idx)
-        chunks.insert(app_chunk_idx + 1, (0x0102, svc_start_tmpl))
-        chunks.insert(app_chunk_idx + 2, (0x0103, svc_end_tmpl))
-        print(f"[manifest] Added <service android:name=\"{service_class}\" />")
+    # Add android:launchMode="singleTask" (2) to .NativeSubclass (the activity with android:screenOrientation)
+    if android_ns_idx is not None and screen_orient_idx >= 0:
+        for i in range(app_chunk_idx + 1, len(chunks)):
+            t, buf = chunks[i]
+            if t == 0x0102:
+                attr_count = struct.unpack_from("<H", buf, 28)[0]
+                if any(struct.unpack_from("<I", buf, 36 + a * 20 + 4)[0] == screen_orient_idx for a in range(attr_count)):
+                    new_attr = struct.pack("<IIIHBBi", android_ns_idx, launch_mode_attr_idx, 0xFFFFFFFF, 8, 0, 0x10, 2)
+                    buf.extend(new_attr)
+                    struct.pack_into("<I", buf, 4, len(buf))
+                    struct.pack_into("<H", buf, 28, attr_count + 1)
+                    chunks[i] = (t, buf)
+                    print("[manifest] NativeSubclass: android:launchMode -> singleTask (2)")
+                    break
 
     total_size = 8 + sum(len(b) for _, b in chunks)
     out = bytearray(struct.pack("<HHI", 0x0003, 8, total_size))
@@ -225,7 +211,7 @@ def patch_axml(
         axml = _axml_add_app_component_factory_and_service(
             axml,
             "com.aghartastudio.googleplay.shufflepuck.WidescreenComponentFactory",
-            "com.aghartastudio.googleplay.shufflepuck.KeepAliveService",
+            "",
         )
 
     pos = 8
